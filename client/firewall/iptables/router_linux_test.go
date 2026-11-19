@@ -402,9 +402,8 @@ func TestRouteFilterAcceptAddsRedirectMark(t *testing.T) {
 	assert.False(t, exists, "redirect mark rule must be removed together with the route rule")
 }
 
-// TestRouteFilterDropSkipsRedirectMark verifies that a dropped route ACL rule
-// gets no paired mangle rule: the traffic is denied by the filter-table route
-// ACL regardless, and marking it Redirected would serve no purpose.
+// TestRouteFilterDropSkipsRedirectMark verifies a route deny drops before DNAT,
+// ahead of overlapping accepts, rather than setting a redirect mark.
 func TestRouteFilterDropSkipsRedirectMark(t *testing.T) {
 	if !isIptablesSupported() {
 		t.Skip("iptables not supported on this system")
@@ -420,14 +419,23 @@ func TestRouteFilterDropSkipsRedirectMark(t *testing.T) {
 
 	sources := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
 	destination := netip.MustParsePrefix("192.168.1.1/32")
+	_, err = r.AddFilterRule(nil, sources, firewall.Network{Prefix: destination}, firewall.ProtocolALL, nil, nil, firewall.ActionAccept)
+	require.NoError(t, err, "add overlapping accept rule")
 	rule, err := r.AddFilterRule(nil, sources, firewall.Network{Prefix: destination}, firewall.ProtocolALL, nil, nil, firewall.ActionDrop)
 	require.NoError(t, err, "AddFilterRule failed")
 
 	stored, ok := r.filters[rule.ID()]
 	require.True(t, ok, "rule not stored in filters")
-	assert.Nil(t, stored.mangleSpecs, "drop route rule must not get a paired mangle rule")
+	require.NotNil(t, stored.mangleSpecs, "route deny must have a pre-DNAT counterpart")
+	rules, err := iptablesClient.List(tableMangle, chainRTPre)
+	require.NoError(t, err)
+	require.Contains(t, rules[1], "-j DROP", "route deny must precede the overlapping accept")
+	require.Contains(t, rules[1], "! --ctstate RELATED,ESTABLISHED", "route deny must exempt established replies")
+	require.NotContains(t, rules[1], "-j MARK", "route deny must not authorize DNAT")
+	require.NotContains(t, rules[1], "--dst-type LOCAL", "route deny must match non-local destinations")
 
 	require.NoError(t, r.DeleteFilterRule(rule))
+	checkTableRuleSpecs(t, iptablesClient, tableMangle, chainRTPre, false, stored.mangleSpecs...)
 }
 
 func TestFindSetNameInRule(t *testing.T) {

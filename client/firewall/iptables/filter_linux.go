@@ -20,11 +20,9 @@ import (
 
 // AddFilterRule installs a packet-filtering rule. With destination
 // empty, the rule goes to the peer ACL input chain plus a paired
-// mangle PREROUTING rule for the redirect mark. With destination set
-// (prefix or named set), it goes to the route ACL forward chain; an
-// accept rule also gets a paired mangle PREROUTING rule for the redirect
-// mark, so downstream DNAT of routed traffic is not mistaken for an
-// ACL bypass attempt.
+// mangle PREROUTING counterpart. With destination set (prefix or named set),
+// it goes to the route ACL forward chain with a prerouting counterpart too.
+// Accepts set the redirect mark; drops deny new traffic before DNAT.
 // Multi-source rules collapse to one iptables rule via the shared
 // hash:net ipset.
 func (r *family) AddFilterRule(
@@ -229,16 +227,8 @@ func (r *family) decrementSetCounter(rule []string) error {
 	return nberrors.FormatErrorOrNil(merr)
 }
 
-// installFilterRule assembles and writes the iptables filter-chain
-// rules for one filter rule, one per source match fragment. With
-// destination empty the rules land in the peer ACL input chain and each
-// gets a paired mangle PREROUTING rule for the redirect mark, guarded by
-// a dst-type LOCAL match. With destination set the rules land in the route
-// ACL forward chain; an accept rule also gets a paired mangle PREROUTING
-// rule (without the LOCAL guard, since a routed destination is never
-// local) so that traffic a route ACL rule accepted, which a third party
-// (e.g. kube-proxy) later DNATs downstream, still carries the redirect
-// mark the mangle FORWARD guard rule looks for. Drop rules get no pairing.
+// installFilterRule pairs each filter-chain rule with pre-DNAT enforcement.
+// Only peer rules require a local destination; routed destinations may be remote.
 func (r *family) installFilterRule(
 	ruleID nbid.RuleID,
 	srcMatches [][]string,
@@ -272,21 +262,7 @@ func (r *family) installFilterRule(
 		specs = append(specs, destExp...)
 		specs = append(specs, matchSpecs...)
 
-		var mangleSpecs []string
-		if !isRoute {
-			mangleSpecs = slices.Clone(specs)
-			mangleSpecs = append(mangleSpecs,
-				"-i", r.wgIface.Name(),
-				"-m", "addrtype", "--dst-type", "LOCAL",
-				"-j", "MARK", "--set-xmark", fwmarkMask(nbnet.PreroutingFwmarkRedirected),
-			)
-		} else if action == firewall.ActionAccept {
-			mangleSpecs = slices.Clone(specs)
-			mangleSpecs = append(mangleSpecs,
-				"-i", r.wgIface.Name(),
-				"-j", "MARK", "--set-xmark", fwmarkMask(nbnet.PreroutingFwmarkRedirected),
-			)
-		}
+		mangleSpecs := r.filterPreroutingSpecs(specs, isRoute, action)
 
 		specs = append(specs, "-j", actionToStr(action))
 
@@ -298,11 +274,23 @@ func (r *family) installFilterRule(
 			return nil, fmt.Errorf("install filter rule on %s: %w", chain, err)
 		}
 
-		// The mangle redirect-mark rule is best effort: the filter rule itself
-		// is what enforces the ACL, so a mangle failure must not undo it. Drop
-		// the spec so teardown does not try to remove a rule that was not added.
 		if mangleSpecs != nil {
-			if err := r.iptablesClient.Append(tableMangle, chainRTPre, mangleSpecs...); err != nil {
+			err := r.insertMangleRule(action, mangleSpecs)
+			switch {
+			case err == nil:
+			case action != firewall.ActionAccept:
+				// Without the drop counterpart, DNAT'd traffic bypasses the
+				// drop on the forward path. Fail the rule like a failed
+				// filter rule.
+				installed = append(installed, filterSpecs{specs: specs})
+				r.removeFilterSpecs(chain, installed)
+				r.dropSourceMatch(destExp)
+				return nil, fmt.Errorf("install mangle rule on %s: %w", chainRTPre, err)
+			default:
+				// The accept counterpart is best effort: the filter rule itself
+				// is what enforces the ACL, so a mangle failure must not undo it.
+				// Drop the spec so teardown does not try to remove a rule that
+				// was not added.
 				log.Errorf("add mangle rule: %v", err)
 				mangleSpecs = nil
 			}
@@ -321,6 +309,22 @@ func (r *family) installFilterRule(
 	}, nil
 }
 
+func (r *family) filterPreroutingSpecs(specs []string, isRoute bool, action firewall.Action) []string {
+	paired := append(slices.Clone(specs), "-i", r.wgIface.Name())
+	if !isRoute {
+		paired = append(paired, "-m", "addrtype", "--dst-type", "LOCAL")
+	}
+	if action == firewall.ActionAccept {
+		return append(paired, "-j", "MARK", "--set-xmark", fwmarkMask(nbnet.PreroutingFwmarkRedirected))
+	}
+
+	// Drop before DNAT can bypass the ACL, but preserve established replies.
+	return append(paired,
+		"-m", "conntrack", "!", "--ctstate", "RELATED,ESTABLISHED",
+		"-j", "DROP",
+	)
+}
+
 // insertFilterRule writes one assembled rule spec into the given ACL
 // chain. Peer ACL drops are inserted at position 1 so they precede the
 // chain's catch-all; route ACL drops are inserted at position 2 to sit
@@ -334,6 +338,14 @@ func (r *family) insertFilterRule(chain string, action firewall.Action, specs []
 		return r.iptablesClient.Insert(tableFilter, chain, pos, specs...)
 	}
 	return r.iptablesClient.Append(tableFilter, chain, specs...)
+}
+
+// insertMangleRule keeps peer and route denies ahead of redirect-mark accepts.
+func (r *family) insertMangleRule(action firewall.Action, specs []string) error {
+	if action != firewall.ActionAccept {
+		return r.iptablesClient.Insert(tableMangle, chainRTPre, 1, specs...)
+	}
+	return r.iptablesClient.Append(tableMangle, chainRTPre, specs...)
 }
 
 // removeFilterSpecs deletes the already-installed rules of a partially

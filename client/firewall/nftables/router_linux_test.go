@@ -369,13 +369,13 @@ func TestRouter_RouteFilterAccept_AddsRedirectMarkRule(t *testing.T) {
 
 	workTable, err := createWorkTable()
 	require.NoError(t, err, "Failed to create work table")
-	defer deleteWorkTable()
+	t.Cleanup(deleteWorkTable)
 
 	r := newFamily(workTable, ifaceMock, iface.DefaultMTU)
 	require.NoError(t, r.init(workTable))
-	defer func(r *family) {
+	t.Cleanup(func() {
 		require.NoError(t, r.Reset(), "Failed to reset rules")
-	}(r)
+	})
 
 	sources := []netip.Prefix{netip.MustParsePrefix("100.87.0.0/16")}
 	destination := netip.MustParsePrefix("192.168.178.222/32")
@@ -411,9 +411,8 @@ func TestRouter_RouteFilterAccept_AddsRedirectMarkRule(t *testing.T) {
 	assert.True(t, metaWrite.SourceRegister)
 }
 
-// TestRouter_RouteFilterDrop_SkipsRedirectMarkRule verifies that a dropped
-// route ACL rule gets no paired mangle rule: the traffic is denied by the
-// route ACL regardless, and marking it Redirected would serve no purpose.
+// TestRouter_RouteFilterDrop_SkipsRedirectMarkRule verifies a route deny drops
+// before DNAT, ahead of overlapping accepts, without setting a redirect mark.
 func TestRouter_RouteFilterDrop_SkipsRedirectMarkRule(t *testing.T) {
 	if check() != NFTABLES {
 		t.Skip("nftables not supported on this system")
@@ -421,16 +420,18 @@ func TestRouter_RouteFilterDrop_SkipsRedirectMarkRule(t *testing.T) {
 
 	workTable, err := createWorkTable()
 	require.NoError(t, err, "Failed to create work table")
-	defer deleteWorkTable()
+	t.Cleanup(deleteWorkTable)
 
 	r := newFamily(workTable, ifaceMock, iface.DefaultMTU)
 	require.NoError(t, r.init(workTable))
-	defer func(r *family) {
+	t.Cleanup(func() {
 		require.NoError(t, r.Reset(), "Failed to reset rules")
-	}(r)
+	})
 
 	sources := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
 	destination := netip.MustParsePrefix("192.168.1.1/32")
+	_, err = r.AddFilterRule(nil, sources, firewall.Network{Prefix: destination}, firewall.ProtocolALL, nil, nil, firewall.ActionAccept)
+	require.NoError(t, err, "add overlapping accept rule")
 	rule, err := r.AddFilterRule(nil, sources, firewall.Network{Prefix: destination}, firewall.ProtocolALL, nil, nil, firewall.ActionDrop)
 	require.NoError(t, err, "AddFilterRule failed")
 	t.Cleanup(func() {
@@ -439,7 +440,19 @@ func TestRouter_RouteFilterDrop_SkipsRedirectMarkRule(t *testing.T) {
 
 	stored, ok := r.filters[id.RuleID(rule.ID())]
 	require.True(t, ok, "rule not stored in filters")
-	assert.Nil(t, stored.mangleRule, "drop route rule must not get a paired mangle rule")
+	require.NotNil(t, stored.mangleRule, "route deny must have a pre-DNAT counterpart")
+	rules, err := r.conn.GetRules(r.workTable, r.chainPrerouting)
+	require.NoError(t, err)
+	require.NotEmpty(t, rules, "prerouting must contain the route deny")
+	assert.Equal(t, []byte(rule.ID()), rules[0].UserData, "route deny must precede overlapping accepts")
+	requireDropUnlessEstablished(t, rules[0].Exprs)
+	for _, e := range rules[0].Exprs {
+		_, local := e.(*expr.Fib)
+		assert.False(t, local, "route deny must match non-local destinations")
+		if meta, ok := e.(*expr.Meta); ok {
+			assert.False(t, meta.Key == expr.MetaKeyMARK && meta.SourceRegister, "route deny must not authorize DNAT")
+		}
+	}
 }
 
 func TestNftablesCreateIpSet(t *testing.T) {
@@ -991,6 +1004,7 @@ func deleteWorkTable() {
 	for _, t := range tables {
 		if t.Name == tableNameNetbird {
 			sConn.DelTable(t)
+			_ = sConn.Flush()
 		}
 	}
 }

@@ -22,13 +22,9 @@ import (
 // AddFilterRule installs one nftables packet-filter rule. With
 // destination empty the rule goes to the peer ACL input chain plus a
 // paired prerouting mangle rule for the redirect mark. With
-// destination set (prefix or named set) it goes to the route ACL
-// forward chain; an accept rule also gets a paired prerouting mangle
-// rule for the redirect mark (without the peer path's local-destination
-// guard, since a routed destination is never local), so downstream DNAT
-// of routed traffic is not mistaken for an ACL bypass attempt. Multi-source
-// rules collapse to one nftables rule backed by the shared refcounted
-// hash:net set.
+// destination set (prefix or named set) it goes to the route ACL forward
+// chain with a prerouting counterpart too. Accepts set the redirect mark;
+// drops deny new traffic before DNAT. Multi-source rules share a hash:net set.
 func (r *family) AddFilterRule(
 	id []byte,
 	sources []netip.Prefix,
@@ -92,15 +88,11 @@ func (r *family) AddFilterRule(
 	// Build the paired prerouting mangle rule before flushing so both
 	// rules commit in one transaction. An anonymous port set binds to
 	// exactly one rule, so the mangle rule needs its own expression list
-	// with fresh ports, not a clone of the main rule's; srcExprs/destExprs
-	// are reused as-is since their sets are shared and already refcounted
-	// once. Guard on the prerouting chain first: building the expressions
-	// queues the port set, so skipping the build when there is no chain to
-	// bind it to keeps an unbound set out of the connection batch. Route
-	// pairing is skipped for drop rules: the traffic is denied by the route
-	// ACL regardless, and marking it Redirected would serve no purpose.
+	// with fresh ports, not a clone of the main rule's. Shared network sets
+	// are already refcounted once. Without a prerouting chain, skip the build
+	// so it cannot leave an unbound anonymous set in the connection batch.
 	var mangleRule *nftables.Rule
-	if r.chainPrerouting != nil && (!isRoute || action == firewall.ActionAccept) {
+	if r.chainPrerouting != nil {
 		var mangleExprs []expr.Any
 		var err error
 		if isRoute {
@@ -112,7 +104,7 @@ func (r *family) AddFilterRule(
 			r.dropNetworkMatch(exprs)
 			return nil, fmt.Errorf("build mangle rule: %w", err)
 		}
-		mangleRule = r.queuePreroutingRule(mangleExprs, userData, !isRoute)
+		mangleRule = r.queuePreroutingRule(mangleExprs, userData, action, !isRoute)
 	}
 
 	nftRule := &nftables.Rule{
@@ -145,9 +137,10 @@ func (r *family) AddFilterRule(
 }
 
 // buildPeerFilterExprs assembles the input-chain (peer ACL) match: the
-// IP-header protocol byte read via Payload, then source, then ports
-// (no counter), matching the historical peer shape so per-rule kernel
-// state is identical to pre-unification.
+// transport protocol via meta l4proto, then source, then ports (no counter).
+// The protocol must be the one the kernel finds after walking any IPv6
+// extension headers; the fixed header's Next Header byte only names it when
+// there are none.
 func (r *family) buildPeerFilterExprs(
 	srcExprs []expr.Any,
 	proto firewall.Protocol,
@@ -161,12 +154,7 @@ func (r *family) buildPeerFilterExprs(
 			return nil, fmt.Errorf("convert protocol to number: %w", err)
 		}
 		exprs = append(exprs,
-			&expr.Payload{
-				DestRegister: 1,
-				Base:         expr.PayloadBaseNetworkHeader,
-				Offset:       r.af.protoOffset,
-				Len:          1,
-			},
+			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{protoNum}},
 		)
 	}

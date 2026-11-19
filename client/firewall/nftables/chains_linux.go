@@ -72,6 +72,7 @@ func (r *family) createContainers() error {
 	})
 
 	insertReturnTrafficRule(r.conn, r.workTable, r.chains[chainNameRoutingFw])
+	r.addHairpinDropRule(r.chains[chainNameMangleForward])
 
 	r.addPostroutingRules()
 
@@ -586,16 +587,10 @@ func (r *family) Flush() error {
 	return nil
 }
 
-// queuePreroutingRule builds the prerouting mangle rule that marks
-// redirected traffic and queues it on the connection without flushing,
-// so the caller can commit it in the same transaction as the rule it
-// pairs with. Returns nil when the prerouting chain is absent, in which
-// case nothing is queued. requireLocalDest gates the mark on the packet's
-// pre-DNAT destination being a local address (the peer ACL case, where a
-// docker/podman-style external DNAT is what turns INPUT traffic into
-// FORWARD traffic); route ACL pairing passes false since a routed
-// destination is never local.
-func (r *family) queuePreroutingRule(expressions []expr.Any, userData []byte, requireLocalDest bool) *nftables.Rule {
+// queuePreroutingRule pairs an ACL with pre-DNAT enforcement. Peer rules
+// require a local destination; route rules match the original destination.
+// Drops precede accepts so a redirect mark cannot bypass a deny.
+func (r *family) queuePreroutingRule(expressions []expr.Any, userData []byte, action firewall.Action, requireLocalDest bool) *nftables.Rule {
 	if r.chainPrerouting == nil {
 		log.Warn("prerouting chain is not created")
 		return nil
@@ -631,14 +626,26 @@ func (r *family) queuePreroutingRule(expressions []expr.Any, userData []byte, re
 		)
 	}
 
-	preroutingExprs = append(preroutingExprs, metaMarkOrExprs(nbnet.PreroutingFwmarkRedirected)...)
-
-	return r.conn.AddRule(&nftables.Rule{
+	rule := &nftables.Rule{
 		Table:    r.workTable,
 		Chain:    r.chainPrerouting,
-		Exprs:    preroutingExprs,
 		UserData: userData,
-	})
+	}
+
+	// Drop denied traffic here, before DNAT can divert it to the forward
+	// path where a route ACL could accept it. Established and related
+	// packets are exempt so replies to connections the host opened keep
+	// passing, as they do on the iptables backend.
+	if action != firewall.ActionAccept {
+		preroutingExprs = append(preroutingExprs, getNotEstablishedExprs()...)
+		preroutingExprs = append(preroutingExprs, &expr.Verdict{Kind: expr.VerdictDrop})
+		rule.Exprs = preroutingExprs
+		return r.conn.InsertRule(rule)
+	}
+
+	preroutingExprs = append(preroutingExprs, metaMarkOrExprs(nbnet.PreroutingFwmarkRedirected)...)
+	rule.Exprs = preroutingExprs
+	return r.conn.AddRule(rule)
 }
 
 func (r *family) createDefaultChains() (err error) {
@@ -702,6 +709,33 @@ func (r *family) addFwmarkToForward(chainFwFilter *nftables.Chain) {
 		Table: r.workTable,
 		Chain: chainFwFilter,
 		Exprs: exprs,
+	})
+}
+
+// addHairpinDropRule runs before filter accepts, including redirect-mark accepts.
+// Otherwise a broad route can forward traffic under this peer's overlay identity.
+func (r *family) addHairpinDropRule(chain *nftables.Chain) {
+	expressions := []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
+		&expr.Cmp{
+			Op:       expr.CmpOpEq,
+			Register: 1,
+			Data:     ifname(r.wgIface.Name()),
+		},
+		&expr.Meta{Key: expr.MetaKeyOIFNAME, Register: 1},
+		&expr.Cmp{
+			Op:       expr.CmpOpEq,
+			Register: 1,
+			Data:     ifname(r.wgIface.Name()),
+		},
+	}
+	expressions = append(expressions, getNotEstablishedExprs()...)
+	expressions = append(expressions, &expr.Verdict{Kind: expr.VerdictDrop})
+
+	_ = r.conn.AddRule(&nftables.Rule{
+		Table: r.workTable,
+		Chain: chain,
+		Exprs: expressions,
 	})
 }
 
