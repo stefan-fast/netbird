@@ -38,8 +38,13 @@ func (r *family) AddFilterRule(
 
 	ruleID := nbid.GenerateRuleID(sources, destination, proto, sPort, dPort, action)
 	if existing, ok := r.filters[ruleID]; ok {
+		if err := r.finishIncompleteFilter(existing, proto, sPort, dPort, isRoute); err != nil {
+			return nil, err
+		}
 		return existing, nil
 	}
+
+	pendingBefore := r.pendingSetSnapshot()
 
 	srcExprs, err := r.applyNetwork(sourceNetwork(sources), sources, true)
 	if err != nil {
@@ -54,7 +59,7 @@ func (r *family) AddFilterRule(
 	if isRoute {
 		destExprs, err = r.applyNetwork(destination, nil, false)
 		if err != nil {
-			r.dropNetworkMatch(srcExprs)
+			r.rollbackQueuedNetwork(srcExprs, r.pendingAddedSince(pendingBefore))
 			return nil, fmt.Errorf("apply destination: %w", err)
 		}
 	}
@@ -66,15 +71,15 @@ func (r *family) AddFilterRule(
 		exprs, err = r.buildPeerFilterExprs(srcExprs, proto, sPort, dPort)
 	}
 	if err != nil {
-		r.dropNetworkMatch(srcExprs)
-		r.dropNetworkMatch(destExprs)
+		networkExprs := append(slices.Clone(srcExprs), destExprs...)
+		r.rollbackQueuedNetwork(networkExprs, r.pendingAddedSince(pendingBefore))
 		return nil, err
 	}
 
 	mainExprs := slices.Clone(exprs)
-	verdict := expr.VerdictAccept
-	if action == firewall.ActionDrop {
-		verdict = expr.VerdictDrop
+	verdict := expr.VerdictDrop
+	if action == firewall.ActionAccept {
+		verdict = expr.VerdictAccept
 	}
 	mainExprs = append(mainExprs, &expr.Verdict{Kind: verdict})
 
@@ -85,55 +90,195 @@ func (r *family) AddFilterRule(
 
 	userData := []byte(ruleID)
 
-	// Build the paired prerouting mangle rule before flushing so both
-	// rules commit in one transaction. An anonymous port set binds to
-	// exactly one rule, so the mangle rule needs its own expression list
-	// with fresh ports, not a clone of the main rule's. Shared network sets
-	// are already refcounted once. Without a prerouting chain, skip the build
-	// so it cannot leave an unbound anonymous set in the connection batch.
-	var mangleRule *nftables.Rule
-	if r.chainPrerouting != nil {
-		var mangleExprs []expr.Any
-		var err error
-		if isRoute {
-			mangleExprs, err = r.buildRouteMatchExprs(srcExprs, destExprs, proto, sPort, dPort)
-		} else {
-			mangleExprs, err = r.buildPeerFilterExprs(srcExprs, proto, sPort, dPort)
-		}
-		if err != nil {
-			r.dropNetworkMatch(exprs)
-			return nil, fmt.Errorf("build mangle rule: %w", err)
-		}
-		mangleRule = r.queuePreroutingRule(mangleExprs, userData, action, !isRoute)
-	}
-
 	nftRule := &nftables.Rule{
 		Table:    r.workTable,
 		Chain:    chain,
 		Exprs:    mainExprs,
 		UserData: userData,
 	}
-	if action == firewall.ActionDrop {
+	if action != firewall.ActionAccept {
 		nftRule = r.conn.InsertRule(nftRule)
 	} else {
 		nftRule = r.conn.AddRule(nftRule)
 	}
+	// Commit the filter rule (and any named set it looks up) before the
+	// prerouting mangle pair. The mangle rule uses nft_fib; if that
+	// expression is missing the kernel returns ENOENT and a shared batch
+	// would roll back the ACL as well. DNS forward and single-source
+	// peer rules hit this path with no named set, so the set-ID fix
+	// cannot save them.
+	queued := r.pendingForExprs(exprs)
 	if err := r.conn.Flush(); err != nil {
+		r.discardPendingSets(r.pendingAddedSince(pendingBefore))
 		r.dropNetworkMatch(exprs)
 		return nil, fmt.Errorf(flushError, err)
 	}
+	rolledBack := false
+	if err := r.commitOverflowOrRollback(queued, func() bool {
+		rolledBack = r.rollbackFlushedFilterRule(nftRule, exprs)
+		return rolledBack
+	}); err != nil {
+		if !rolledBack {
+			r.filters[ruleID] = &Rule{
+				nftRule: nftRule,
+				sources: sources,
+				id:      ruleID,
+				action:  action,
+			}
+		}
+		return nil, err
+	}
 
 	rule := &Rule{
-		nftRule:    nftRule,
-		mangleRule: mangleRule,
-		sources:    sources,
-		id:         ruleID,
+		nftRule: nftRule,
+		sources: sources,
+		id:      ruleID,
+		action:  action,
 	}
 	r.filters[ruleID] = rule
+	if err := r.finishIncompleteFilter(rule, proto, sPort, dPort, isRoute); err != nil {
+		return nil, err
+	}
 
 	log.Debugf("added filter rule: sources=%v, destination=%v, proto=%v, sPort=%v, dPort=%v, action=%v",
 		sources, destination, proto, sPort, dPort, action)
 	return rule, nil
+}
+
+// finishIncompleteFilter completes a rule that landed in the kernel but
+// whose overflow commit (and therefore prerouting pair) did not. The
+// retry must install the redirect-mark mangle before reporting success.
+func (r *family) finishIncompleteFilter(
+	existing *Rule,
+	proto firewall.Protocol,
+	sPort, dPort *firewall.Port,
+	isRoute bool,
+) error {
+	if existing.nftRule != nil {
+		if names := r.pendingForExprs(existing.nftRule.Exprs); len(names) > 0 {
+			if err := r.commitPendingSets(names); err != nil {
+				return fmt.Errorf("add remaining ipset elements: %w", err)
+			}
+		}
+	}
+	if existing.mangleRule != nil {
+		return nil
+	}
+	if r.chainPrerouting == nil {
+		if r.denyOnly || existing.action == firewall.ActionAccept {
+			return nil
+		}
+		return fmt.Errorf("prerouting chain unavailable for deny rule")
+	}
+	var networkExprs []expr.Any
+	if existing.nftRule != nil {
+		networkExprs = networkMatchExprs(existing.nftRule.Exprs)
+	}
+	paired, err := r.flushPreroutingPair(networkExprs, proto, sPort, dPort, []byte(existing.id), existing.action, isRoute)
+	if err != nil {
+		if existing.action != firewall.ActionAccept {
+			return err
+		}
+		log.Debugf("optional prerouting mark: %v", err)
+		return nil
+	}
+	existing.mangleRule = paired
+	return nil
+}
+
+// rollbackQueuedNetwork commits any named sets already queued on conn so
+// they can be deleted, then drops their refcounts. google/nftables cannot
+// unqueue AddSet; deleting through sConn before that flush misses them.
+func (r *family) rollbackQueuedNetwork(exprs []expr.Any, queued []string) {
+	r.discardPendingSets(queued)
+	if err := r.conn.Flush(); err != nil {
+		log.Debugf("flush queued sets for rollback: %v", err)
+	}
+	r.dropNetworkMatch(exprs)
+}
+
+// rollbackFlushedFilterRule deletes a filter rule that already landed in the
+// kernel after conn.Flush, then drops the ipset refs so a partial source set
+// is not left live. The rule is not yet tracked in r.filters. Refs are
+// dropped only after the kernel delete commits; otherwise the live rule
+// would point at a set the counter already released.
+func (r *family) rollbackFlushedFilterRule(nftRule *nftables.Rule, exprs []expr.Any) bool {
+	if r.deleteFlushedRule(nftRule) {
+		r.dropNetworkMatch(exprs)
+		return true
+	}
+	log.Errorf("overflow rollback: leaving ipset refs and pending overflow because the filter rule may still be in the kernel")
+	return false
+}
+
+// deleteFlushedRule removes a rule that is already in the kernel. It looks
+// the handle up by UserData when Flush did not populate it. False means the
+// delete did not commit, so callers must not drop tracking or set refs.
+func (r *family) deleteFlushedRule(nftRule *nftables.Rule) bool {
+	if nftRule == nil || nftRule.Chain == nil || r.workTable == nil {
+		return false
+	}
+	toDelete := nftRule
+	if nftRule.Handle == 0 {
+		list, err := r.conn.GetRules(r.workTable, nftRule.Chain)
+		if err != nil {
+			log.Errorf("list rules for overflow rollback: %v", err)
+			return false
+		}
+		for _, rule := range list {
+			if string(rule.UserData) == string(nftRule.UserData) {
+				toDelete = rule
+				break
+			}
+		}
+	}
+	if toDelete.Handle == 0 {
+		log.Errorf("overflow rollback: filter rule has no handle")
+		return false
+	}
+	var err error
+	for attempt := 1; attempt <= pendingSetCommitAttempts; attempt++ {
+		if err = r.conn.DelRule(toDelete); err != nil {
+			log.Errorf("queue overflow rollback delete attempt %d/%d: %v", attempt, pendingSetCommitAttempts, err)
+			continue
+		}
+		if err = r.conn.Flush(); err != nil {
+			log.Errorf("flush overflow rollback delete attempt %d/%d: %v", attempt, pendingSetCommitAttempts, err)
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// flushPreroutingPair keeps the filter ACL installed if its counterpart fails.
+// Port sets must be rebuilt because anonymous sets bind to exactly one rule.
+func (r *family) flushPreroutingPair(
+	networkExprs []expr.Any,
+	proto firewall.Protocol,
+	sPort, dPort *firewall.Port,
+	userData []byte,
+	action firewall.Action,
+	isRoute bool,
+) (*nftables.Rule, error) {
+	var mangleExprs []expr.Any
+	var err error
+	if isRoute {
+		mangleExprs, err = r.buildRouteMatchExprs(networkExprs, nil, proto, sPort, dPort)
+	} else {
+		mangleExprs, err = r.buildPeerFilterExprs(networkExprs, proto, sPort, dPort)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("build mangle rule: %w", err)
+	}
+	mangleRule := r.queuePreroutingRule(mangleExprs, userData, action, !isRoute)
+	if mangleRule == nil {
+		return nil, fmt.Errorf("queue prerouting counterpart")
+	}
+	if err := r.conn.Flush(); err != nil {
+		return nil, fmt.Errorf("flush prerouting mangle rule: %w", err)
+	}
+	return mangleRule, nil
 }
 
 // buildPeerFilterExprs assembles the input-chain (peer ACL) match: the
@@ -177,7 +322,7 @@ func (r *family) buildRouteFilterExprs(
 ) ([]expr.Any, error) {
 	exprs, err := r.buildRouteMatchExprs(srcExprs, destExprs, proto, sPort, dPort)
 	if err != nil {
-		return nil, err
+		return exprs, err
 	}
 	exprs = append(exprs, &expr.Counter{})
 	return exprs, nil
@@ -200,7 +345,7 @@ func (r *family) buildRouteMatchExprs(
 	if proto != firewall.ProtocolALL {
 		protoNum, err := r.af.protoNum(proto)
 		if err != nil {
-			return nil, fmt.Errorf("convert protocol to number: %w", err)
+			return exprs, fmt.Errorf("convert protocol to number: %w", err)
 		}
 		exprs = append(exprs,
 			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
@@ -209,7 +354,7 @@ func (r *family) buildRouteMatchExprs(
 
 		portExprs, err := r.applyPorts(sPort, dPort)
 		if err != nil {
-			return nil, err
+			return exprs, err
 		}
 		exprs = append(exprs, portExprs...)
 	}
@@ -557,4 +702,39 @@ func findSets(rule *nftables.Rule) []string {
 		}
 	}
 	return sets
+}
+
+// networkMatchExprs copies source and destination matches without reserving
+// their named sets again. Transaction-local set IDs must not cross flushes.
+func networkMatchExprs(exprs []expr.Any) []expr.Any {
+	i := 0
+	if i+1 < len(exprs) {
+		meta, isMeta := exprs[i].(*expr.Meta)
+		_, isCmp := exprs[i+1].(*expr.Cmp)
+		if isMeta && isCmp && meta.Key == expr.MetaKeyL4PROTO {
+			i += 2
+		}
+	}
+	var out []expr.Any
+	for ; i < len(exprs); i++ {
+		switch e := exprs[i].(type) {
+		case *expr.Verdict, *expr.Counter:
+			return out
+		case *expr.Meta:
+			if e.Key == expr.MetaKeyL4PROTO {
+				return out
+			}
+		case *expr.Lookup:
+			lookup := *e
+			lookup.SetID = 0
+			out = append(out, &lookup)
+			continue
+		case *expr.Payload:
+			if e.Base == expr.PayloadBaseTransportHeader {
+				return out
+			}
+		}
+		out = append(out, exprs[i])
+	}
+	return out
 }
